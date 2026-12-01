@@ -1,0 +1,6 @@
+<!doctype html><meta charset="utf-8"><title>AYCL koersen</title>
+<body style="font-family:system-ui;max-width:640px;margin:40px auto;padding:0 16px">
+<h1>AYCL koersbestand</h1>
+<p>Dit is het koersbestand voor de Beursbaas-oefening (keuzedeel K1484). Het wordt elke werkdag automatisch bijgewerkt.</p>
+<p><a href="koersen.json">koersen.json</a> · <span id="s">laden…</span></p>
+<script>fetch('koersen.json').then(r=>r.json()).then(d=>{document.getElementById('s').textContent='slotkoersen van '+d.slotdatum+', bijgewerkt '+d.bijgewerkt+', '+Object.keys(d.koers).length+' producten'})</script>
