@@ -1,0 +1,26 @@
+# Elke werkdag na sluiting van de beurzen: koersen ophalen en docs/koersen.json bijwerken.
+# GitHub Pages zet de map docs/ online; het SCORM-pakket leest daar het bestand.
+name: Koersen bijwerken
+on:
+  schedule:
+    - cron: "15 22 * * 1-5"   # 22:15 UTC, na sluiting Amsterdam en New York
+    - cron: "0 12 * * 1-5"    # 12:00 UTC, extra run (vangnet als de avondrun mislukt)
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency: koersen
+jobs:
+  koersen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install yfinance pandas
+      - run: python koersen_ophalen.py
+      - name: Opslaan als er iets veranderd is
+        run: |
+          git config user.name "koersen-bot"
+          git config user.email "koersen-bot@users.noreply.github.com"
+          git add docs/koersen.json
+          git diff --cached --quiet || (git commit -m "Koersen $(date -u +%F)" && git push)
