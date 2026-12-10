@@ -9,7 +9,7 @@ daardoor elke dag hetzelfde als je het script opnieuw draait.
 
   pip install yfinance  &&  python koersen_ophalen.py
 """
-import csv, io, json, math, datetime as dt, urllib.request
+import csv, io, json, math, sys, time, datetime as dt, urllib.request
 from pathlib import Path
 import pandas as pd
 import yfinance as yf
@@ -22,8 +22,29 @@ ECB = "https://data-api.ecb.europa.eu/service/data/"
 
 
 def ecb(pad):
-    with urllib.request.urlopen(ECB + pad, timeout=90) as r:
-        return list(csv.DictReader(io.StringIO(r.read().decode())))
+    for poging in range(4):
+        try:
+            with urllib.request.urlopen(ECB + pad, timeout=90) as r:
+                return list(csv.DictReader(io.StringIO(r.read().decode())))
+        except Exception as e:
+            print(f"ECB lukte niet (poging {poging + 1}): {e}")
+            time.sleep(15 * (poging + 1))
+    raise SystemExit("ECB-data niet bereikbaar na 4 pogingen.")
+
+
+def haal_ticker(t, start):
+    """Eén ticker ophalen, met een paar nieuwe pogingen (Yahoo weigert soms tijdelijk)."""
+    for poging in range(4):
+        try:
+            h = yf.Ticker(t).history(start=start, auto_adjust=False, actions=True)
+            if len(h) and h["Close"].notna().sum() > 5:
+                h.index = h.index.tz_localize(None).normalize()
+                return h
+            print(f"{t}: geen data (poging {poging + 1})")
+        except Exception as e:
+            print(f"{t}: fout (poging {poging + 1}): {e}")
+        time.sleep(5 * (poging + 1))
+    return None
 
 
 def spot(c, t):
@@ -47,13 +68,30 @@ def main():
     cat = json.loads((HIER / "catalogus.json").read_text(encoding="utf-8"))
     live = [p for p in cat if p["bron"] == "live"]
     start = (pd.Timestamp(ANKER) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
-    raw = yf.download([p["yahoo"] for p in live], start=start, auto_adjust=False, actions=True, progress=False)
-    adj = yf.download([p["yahoo"] for p in live], start=start, auto_adjust=True, progress=False)["Close"].ffill()
+    # Per ticker ophalen (betrouwbaarder dan alles in één keer). Lukt een ticker niet, dan
+    # gebruiken we voor dat product de reeks uit het vorige koersbestand.
+    data = {}
+    for p in live:
+        h = haal_ticker(p["yahoo"], start)
+        if h is not None: data[p["id"]] = h
+        time.sleep(0.5)
+    mislukt = [p["id"] for p in live if p["id"] not in data]
+    if len(mislukt) > len(live) / 2:
+        raise SystemExit(f"Te weinig koersen opgehaald ({len(live) - len(mislukt)} van {len(live)}). Bestand niet bijgewerkt.")
+    oud = {}
+    pad_oud = HIER / "docs" / "koersen.json"
+    if pad_oud.exists():
+        o = json.loads(pad_oud.read_text(encoding="utf-8"))
+        oud = {k: pd.Series(v, index=pd.to_datetime(o["datums"]), dtype="float64").dropna() for k, v in o["koers"].items()}
+    raw = {c: pd.DataFrame({i: h[c] for i, h in data.items()}) for c in ["Close", "Low", "High", "Dividends"]}
+    adjall = pd.DataFrame({i: h["Adj Close"] for i, h in data.items()}).ffill()
     fxr = ecb(f"EXR/D.USD.EUR.SP00.A?format=csvdata&startPeriod={start}")
     fx = pd.Series({pd.Timestamp(r["TIME_PERIOD"]): float(r["OBS_VALUE"]) for r in fxr}).sort_index()
 
-    # Kalender: werkdagen waarop Euronext Amsterdam handelde (volgens de AEX-ETF)
-    dagen = raw["Close"]["IAEX.AS"].dropna().index
+    # Kalender: dagen waarop minstens de helft van de Amsterdamse producten een slotkoers heeft
+    ams = [p["id"] for p in live if p["yahoo"].endswith(".AS") and p["id"] in data]
+    telling = raw["Close"][ams].notna().sum(axis=1)
+    dagen = telling[telling >= len(ams) / 2].index
     dagen = dagen[dagen >= ANKER]
     def opdag(s):
         return s.reindex(s.index.union(dagen)).ffill().reindex(dagen)
@@ -61,10 +99,14 @@ def main():
     koers, div, serie, ko = {}, {}, {}, {}
 
     for p in live:
-        c = opdag(raw["Close"][p["yahoo"]].dropna())
+        if p["id"] not in data:
+            if p["id"] in oud:
+                print(f"{p['id']}: vorige koersen gebruikt"); koers[p["id"]] = opdag(oud[p["id"]])
+            continue
+        c = opdag(raw["Close"][p["id"]].dropna())
         if p["currency"] == "USD": c = c / fxd
         koers[p["id"]] = c
-        d = raw["Dividends"][p["yahoo"]]; d = d[(d > 0) & (d.index >= ANKER)]
+        d = raw["Dividends"][p["id"]].fillna(0); d = d[(d > 0) & (d.index >= ANKER)]
         if len(d):
             div[p["id"]] = [[i.strftime("%Y-%m-%d"), round(float(a / (fx[:i].iloc[-1] if p["currency"] == "USD" else 1)), 4)] for i, a in d.items()]
 
@@ -82,13 +124,19 @@ def main():
     yid = {p["id"]: p["yahoo"] for p in live}
     for p in [p for p in cat if p.get("fonds")]:
         f = p["fonds"]
-        r = sum(w * opdag(adj[yid[i]].dropna()).pct_change().fillna(0) for i, w in f["mandje"]) - f["ter"] / 100 / 252
+        if any(i not in data for i, _ in f["mandje"]):
+            if p["id"] in oud: koers[p["id"]] = opdag(oud[p["id"]])
+            continue
+        r = sum(w * opdag(adjall[i].dropna()).pct_change().fillna(0) for i, w in f["mandje"]) - f["ter"] / 100 / 252
         r.iloc[0] = 0
         koers[p["id"]] = f["start"] * (1 + r).cumprod()
 
     # Sprinters: dagelijks, met financieringskosten en knock-out op dag-laag/-hoog, vanaf ANKER
     for p in [p for p in cat if p.get("sprinter")]:
-        sp = p["sprinter"]; t = yid[sp["onder"]]; lev, d = sp["hefboom"], sp["richting"]
+        sp = p["sprinter"]; t = sp["onder"]; lev, d = sp["hefboom"], sp["richting"]
+        if t not in data:
+            if p["id"] in oud: koers[p["id"]] = opdag(oud[p["id"]])
+            continue
         c = opdag(raw["Close"][t].dropna()); lo = opdag(raw["Low"][t].dropna()); hi = opdag(raw["High"][t].dropna())
         n, F, prijs, sers, kos, vorig = 0, None, [], [], [], None
         for day in dagen:
